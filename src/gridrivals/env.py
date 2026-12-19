@@ -8,6 +8,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .mapgen import GridMap
+from .observation import encode_observation
 from .types import Action, Position, move
 
 
@@ -19,6 +20,7 @@ class StepResult:
     collision: bool
     picked_up: bool
     delivered: bool
+    invalid_action: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,12 +31,43 @@ class Snapshot:
     steps: int
 
 
+def _coerce_action(action: object) -> Action | None:
+    """Return a valid ``Action`` or ``None`` for invalid actions.
+
+    Rejects booleans explicitly because ``isinstance(True, int)`` is ``True`` in Python.
+    """
+
+    if isinstance(action, Action):
+        return action
+    if isinstance(action, bool):
+        return None
+    if isinstance(action, (int, np.integer)):
+        try:
+            return Action(int(action))
+        except ValueError:
+            return None
+    return None
+
+
 class GridRivalsEnv:
-    """A minimal Gym-like environment without a Gym dependency."""
+    """A minimal, headless Gym-like environment without a Gym dependency.
+
+    Terminal vs. truncated semantics:
+        - ``terminated=True`` when the agent reaches ``dropoff`` while carrying the parcel.
+        - ``truncated=True`` when ``steps == max_steps`` without completing delivery.
+        - Stepping a terminated or truncated environment raises ``RuntimeError`` until
+          ``reset()`` is called.
+    """
 
     def __init__(self, grid_map: GridMap, max_steps: int | None = None) -> None:
         self.map = grid_map
-        self.max_steps = max_steps or grid_map.width * grid_map.height * 2
+        if max_steps is None:
+            resolved_max = grid_map.width * grid_map.height * 2
+        else:
+            if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps <= 0:
+                raise ValueError("max_steps must be a positive integer")
+            resolved_max = max_steps
+        self.max_steps = resolved_max
         self.position = grid_map.start
         self.carrying = self.position == grid_map.pickup
         self.delivered = self.carrying and self.position == grid_map.dropoff
@@ -53,7 +86,7 @@ class GridRivalsEnv:
             steps=self.steps,
         )
 
-    def reset(self) -> dict[str, NDArray[np.float32]]:
+    def reset(self) -> NDArray[np.float32]:
         self.position = self.map.start
         self.carrying = self.position == self.map.pickup
         self.delivered = self.carrying and self.position == self.map.dropoff
@@ -62,17 +95,21 @@ class GridRivalsEnv:
         self._record()
         return self.observation()
 
-    def step(self, action: Action | int) -> StepResult:
+    def step(self, action: Action | int | object) -> StepResult:
         if self.delivered:
             raise RuntimeError("cannot step a terminated environment; call reset()")
         if self.steps >= self.max_steps:
             raise RuntimeError("cannot step a truncated environment; call reset()")
 
-        action = Action(action)
-        candidate = move(self.position, action)
-        collision = not self.map.is_open(candidate)
-        if not collision:
-            self.position = candidate
+        parsed = _coerce_action(action)
+        invalid_action = parsed is None
+        if parsed is None:
+            collision = True
+        else:
+            candidate = move(self.position, parsed)
+            collision = not self.map.is_open(candidate)
+            if not collision:
+                self.position = candidate
 
         self.steps += 1
         picked_up = False
@@ -101,27 +138,10 @@ class GridRivalsEnv:
             collision=collision,
             picked_up=picked_up,
             delivered=delivered_now,
+            invalid_action=invalid_action,
         )
 
-    def observation(self) -> dict[str, NDArray[np.float32]]:
-        """Return five image-like channels and two scalar state features."""
+    def observation(self) -> NDArray[np.float32]:
+        """Return the canonical v2 ``(5, height, width)`` float32 observation."""
 
-        grid = np.zeros((5, self.map.height, self.map.width), dtype=np.float32)
-        for y in range(self.map.height):
-            for x in range(self.map.width):
-                position = (x, y)
-                if position in self.map.walls:
-                    grid[0, y, x] = 1.0
-                else:
-                    grid[1, y, x] = 1.0
-
-        grid[2, self.position[1], self.position[0]] = 1.0
-        if not self.carrying:
-            grid[3, self.map.pickup[1], self.map.pickup[0]] = 1.0
-        grid[4, self.map.dropoff[1], self.map.dropoff[0]] = 1.0
-        state = np.array(
-            [float(self.carrying), self.steps / self.max_steps],
-            dtype=np.float32,
-        )
-        return {"grid": grid, "state": state}
-
+        return encode_observation(self.map, self.position, self.carrying)
